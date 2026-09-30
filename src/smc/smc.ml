@@ -23,10 +23,12 @@ module Report = SmcReport
 module Estimator = SmcEstimator
 module Input = SmcInput
 module Range = SmcRange
+module Simplify = SmcSimplify
 
 module Hmap = SmcRange.HMap
 module Smap = Map.Make(String)
 module S = Set.Make(String)
+
 
 (* -------------------------------------------------------------------------- *)
 (* Solver lifecycle                                                           *)
@@ -84,10 +86,10 @@ let initialize_solver solver trans_sys last_instant =
   (* Global constraints. *)
   TransSys.assert_global_constraints
     trans_sys
-    (SMTSolver.assert_term solver);
+    (SMTSolver.assert_term solver)
 
   (* Initial-state constraint *)
-  SMTSolver.assert_term
+  (*SMTSolver.assert_term
     solver
     (TransSys.init_of_bound
        (Some (SMTSolver.declare_fun solver))
@@ -95,8 +97,32 @@ let initialize_solver solver trans_sys last_instant =
        Numeral.zero);
 
   (* Transition relation up to the requested horizon *)
-  assert_trans solver trans_sys (Numeral.of_int last_instant)
+    assert_trans solver trans_sys (Numeral.of_int last_instant) *)
 
+let build_trace_constraints trans_sys last_instant =
+  let init =
+    TransSys.init_of_bound
+      None
+      trans_sys
+      Numeral.zero
+  in
+
+  let rec build_trans instant acc =
+    if instant > last_instant then
+      List.rev acc
+    else
+      let trans =
+        TransSys.trans_of_bound
+          None
+          trans_sys
+          (Numeral.of_int instant)
+      in
+
+      build_trans
+        (instant + 1)
+        (trans :: acc)
+  in
+  init :: build_trans 1 []
 
 let with_solver trans_sys last_instant f =
   let solver = create_solver trans_sys in
@@ -177,6 +203,52 @@ let build_random_input_equations ranges input_distributions inputs steps =
     ) inputs;
   !equations
 
+
+let add_input_value model state_var instant value =
+  let var =
+    Var.mk_state_var_instance
+      state_var
+      (Numeral.of_int instant)
+  in
+
+  Var.VarHashtbl.replace
+    model
+    var
+    (Model.Term value)
+
+
+let build_random_input_model ranges input_distributions inputs steps =
+  let model = Model.create @@ max 7 @@ List.length inputs * steps in (* why 7 ? *)
+
+  List.iter
+    (fun state_var ->
+       let random_value () =
+         random_input_value ranges input_distributions state_var
+       in
+
+       if StateVar.is_const state_var then
+         let value = random_value () in
+
+         for instant = 0 to steps - 1 do
+           add_input_value
+             model
+             state_var
+             instant
+             value
+         done
+
+       else
+         for instant = 0 to steps - 1 do
+           let value = random_value () in
+
+           add_input_value
+             model
+             state_var
+             instant
+             value
+         done)
+    inputs;
+  model
 
 (* -------------------------------------------------------------------------- *)
 (* Input Distributions                                                        *)
@@ -322,6 +394,32 @@ let violations_of_values props values =
     props
 
 
+let specialize_properties uf_defs model properties =
+  let known_violations, symbolic =
+    List.fold_left
+      (fun (known_violations, symbolic) property ->
+         let term = Simplify.simplify uf_defs model property.term in
+
+         match Simplify.classify term with
+         | Simplify.True ->
+           (* Property is known to hold on this trace. *)
+           known_violations, symbolic
+
+         | Simplify.False ->
+           (* Property is known to fail, provided that the trace itself is feasible. *)
+           property.name :: known_violations, symbolic
+
+         | Simplify.Unknown term ->
+           (* SMT still has to evaluate this property. *)
+           known_violations, { property with term } :: symbolic)
+
+      ([], [])
+      properties
+  in
+
+  List.rev known_violations, List.rev symbolic
+
+
 (* -------------------------------------------------------------------------- *)
 (* Estimators                                                                 *)
 (* -------------------------------------------------------------------------- *)
@@ -405,10 +503,16 @@ type run_result =
   | Rejected
 
 
-let solve_trace solver input_equations properties =
-  SMTSolver.assert_term
+let solve_trace solver residual known_violations properties =
+  (* SMTSolver.assert_term
     solver
-  @@ Term.mk_and input_equations;
+     @@ Term.mk_and input_equations; *)
+  let residual_term = Simplify.residual_term residual in
+
+  if not @@ Term.equal residual_term Term.t_true then
+    SMTSolver.assert_term
+      solver
+      residual_term;
 
   (* TODO: recover timing monitoring *)
   (*  let _start = Unix.gettimeofday () in
@@ -430,14 +534,14 @@ let solve_trace solver input_equations properties =
       violations_of_values
         properties
         values in
-    Accepted violations
+    Accepted (known_violations @ violations)
   in
 
   (* Solver calls *)
   if properties = [] then
     SMTSolver.check_sat_assuming
       solver
-      (fun _solver -> Accepted [])
+      (fun _solver -> Accepted known_violations)
       if_unsat
       [Term.mk_true ()]
   else
@@ -457,6 +561,7 @@ let run_one
     ~solver
     ~trans_sys
     ~last_instant
+    ~trace_constraints
     ~input_ranges
     ~input_distributions
     ~inputs
@@ -464,41 +569,75 @@ let run_one
     ~properties =
 
   (* Build random input equations *)
-  let input_equations =
+  (* let input_equations =
     build_random_input_equations
+      input_ranges
+      input_distributions
+      inputs
+      steps
+     in *)
+  let input_model =
+    build_random_input_model
       input_ranges
       input_distributions
       inputs
       steps
   in
 
-  match Flags.SMC.solver_mode () with
-  | `INCREMENTAL ->
-    begin
-      match solver with
-      | Some solver ->
-        with_incremental_frame
-          solver
-          (fun solver ->
-             solve_trace
-               solver
-               input_equations
-               properties)
-      | None ->
-        KEvent.log
-          L_error
-          "SMC: internal error: incremental solver not initialized";
-        raise (Failure "main")
-    end
-  | `ONESHOT ->
-    with_solver
-      trans_sys
-      last_instant
-      (fun solver ->
-         solve_trace
-           solver
-           input_equations
-           properties)
+  let uf_defs = TransSys.uf_defs trans_sys in
+
+  match Simplify.specialize uf_defs input_model trace_constraints with
+  | Simplify.Infeasible -> Rejected
+  | Simplify.Fixed_point { model; residual; evaluations; learned; profile; stats } ->
+    KEvent.log
+      L_debug
+      "SMC specialization: %d constraint evaluation(s), %d learned value(s), %d residual constraint(s)"
+      evaluations
+      learned
+    @@ List.length residual;
+
+    Simplify.log_profile profile;
+    Simplify.log_stats stats;
+
+    let known_violations, properties =
+      specialize_properties uf_defs model properties in
+
+    KEvent.log
+      L_debug
+      "SMC residual: %a"
+      Term.pp_print_term (Term.mk_and residual);
+
+    (* solve what remains to be solved *)
+
+    match Flags.SMC.solver_mode () with
+    | `INCREMENTAL ->
+      begin
+        match solver with
+        | Some solver ->
+          with_incremental_frame
+            solver
+            (fun solver ->
+               solve_trace
+                 solver
+                 residual
+                 known_violations
+                 properties)
+        | None ->
+          KEvent.log
+            L_error
+            "SMC: internal error: incremental solver not initialized";
+          raise (Failure "main")
+      end
+    | `ONESHOT ->
+      with_solver
+        trans_sys
+        last_instant
+        (fun solver ->
+           solve_trace
+             solver
+             residual
+             known_violations
+             properties)
 
 
 (* -------------------------------------------------------------------------- *)
@@ -514,6 +653,7 @@ let run
     ~statistics
     ~trans_sys
     ~last_instant
+    ~trace_constraints
     ~input_ranges
     ~input_distributions
     ~inputs
@@ -529,6 +669,7 @@ let run
         ~solver
         ~trans_sys
         ~last_instant
+        ~trace_constraints
         ~input_ranges
         ~input_distributions
         ~inputs
@@ -618,6 +759,8 @@ let main  input_sys _ trans_sys =
 
   let last_instant = steps - 1 in
 
+  let trace_constraints = build_trace_constraints trans_sys last_instant in
+
   (********************************** Inputs **********************************)
 
   let input_ranges = Range.input_ranges input_sys trans_sys in
@@ -660,6 +803,7 @@ let main  input_sys _ trans_sys =
                 ~statistics
                 ~trans_sys
                 ~last_instant
+                ~trace_constraints
                 ~input_ranges
                 ~input_distributions
                 ~inputs
@@ -676,6 +820,7 @@ let main  input_sys _ trans_sys =
             ~statistics
             ~trans_sys
             ~last_instant
+            ~trace_constraints
             ~input_ranges
             ~input_distributions
             ~inputs
