@@ -7,7 +7,7 @@
    - variables absent from the model are left untouched;
    - symbolic arithmetic is not rearranged;
    - boolean operators are not expanded;
-   - defined UFs are not unfolded;
+   - defined UFs are unfolded;
    - ITE branches are evaluated lazily whenever the condition is concrete.
 *)
 
@@ -74,6 +74,9 @@ val simplify_with_stats :
   Term.t * stats
 
 val classify : Term.t -> truth
+
+(** Prepare model-independent UF bodies for reuse across sampled traces. *)
+val prepare_uf_defs : TransSys.pred_def list -> TransSys.pred_def list
 
 val specialize :
   TransSys.pred_def list ->

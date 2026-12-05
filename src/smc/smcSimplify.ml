@@ -1206,6 +1206,38 @@ let simplify_with_stats uf_defs model term =
 let simplify uf_defs model term =
   fst (simplify_with_stats uf_defs model term)
 
+(* Distribute lets once, with the UF's formals still free. eval_t resolves
+   bound variables in their defining scope and shares the folded bindings.
+   apply_subst later visits occurrences rather than distinct DAG nodes, so
+   retain the compact body if removing lets would multiply that work. *)
+let prepare_uf_body body =
+  let exception Keep_original in
+  let has_let = ref false and nodes = ref 0 in
+  try
+    ignore (Term.map (fun _ t ->
+      incr nodes;
+      (match Term.node_of_term t with
+       | Term.T.Let _ -> has_let := true
+       | Term.T.Exists _ | Term.T.Forall _ | Term.T.Annot _ ->
+         raise Keep_original
+       | _ -> ());
+      t) body);
+    if not !has_let then body
+    else
+      let budget = 8 * min !nodes (max_int / 8) in
+      let add_size sum (_, child_size) =
+        if child_size > budget - sum then raise Keep_original;
+        sum + child_size
+      in
+      Term.eval_t (fun node children ->
+        Term.construct node, List.fold_left add_size 1 children) body
+      |> fst
+  with Keep_original -> body
+
+let prepare_uf_defs defs =
+  List.map (fun (symbol, (args, body)) ->
+    symbol, (args, prepare_uf_body body)) defs
+
 
 let classify term =
   if is_true term then
@@ -1465,6 +1497,7 @@ let rec add_constraint profile work term =
 
   else
     match Term.destruct term with
+    (* decompose conjunctions *)
     | Term.T.App (symbol, args)
       when Symbol.node_of_symbol symbol = `AND ->
 
@@ -1693,24 +1726,19 @@ let apply_model model terms =
 (* Fixpoint                                                                   *)
 (* -------------------------------------------------------------------------- *)
 
-let specialize uf_defs initial_model constraints =
+let specialize uf_defs input_model constraints =
   let profile =
     empty_profile ()
   in
   let start =
     Unix.gettimeofday ()
   in
-  let model =
-    Model.of_list
-      (Model.to_list initial_model)
-  in
-
   let stats =
     empty_stats ()
   in
 
   let work = {
-    model;
+    model = input_model;
 
     items = Hashtbl.create 251;
     watchers = Var.VarHashtbl.create 251;

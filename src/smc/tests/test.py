@@ -384,6 +384,20 @@ def test_horizon(steps, expected):
     ) == expected
 
 
+@pytest.mark.parametrize("mode", ["oneshot", "incremental"])
+def test_concrete_violation_and_symbolic_trace(mode):
+    params = ["--smc_solver_mode", mode, "--smc_seed", "42"]
+    violated = run_smc("horizon.lus", runs=3, steps=3, params=params)
+    assert sample_counts(violated) == (3, 3, 0)
+    assert property_violation_counts(violated, "count_lt_2") == (3, 3)
+
+    symbolic = run_smc("any_deterministic.lus", runs=3, steps=2,
+                       params=params + ["-vv"])
+    assert re.search(r"[1-9]\d* residual constraint\(s\)", symbolic)
+    assert sample_counts(symbolic) == (3, 3, 0)
+    assert property_violation_counts(symbolic, "any_constraint") == (0, 3)
+
+
 @pytest.mark.parametrize(
     "steps, expected",
     [

@@ -558,6 +558,7 @@ let solve_trace solver residual known_violations properties =
  * constraints.
  *)
 let run_one
+    ~uf_defs
     ~solver
     ~trans_sys
     ~last_instant
@@ -583,8 +584,6 @@ let run_one
       inputs
       steps
   in
-
-  let uf_defs = TransSys.uf_defs trans_sys in
 
   match Simplify.specialize uf_defs input_model trace_constraints with
   | Simplify.Infeasible -> Rejected
@@ -660,12 +659,14 @@ let run
     ~steps
     ~properties =
 
+  let uf_defs = Simplify.prepare_uf_defs (TransSys.uf_defs trans_sys) in
   (* TODO: add maximum iteration credit *)
   while not @@ estimators_finished estimator_config estimators do
     statistics := Report.inc_generated !statistics;
 
     let run_status =
       run_one
+        ~uf_defs
         ~solver
         ~trans_sys
         ~last_instant
